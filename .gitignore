@@ -1,2 +1,6 @@
 venv/
 .env
+
+# Scraped data and test outputs
+trane_models_fixed/
+test/test_output/

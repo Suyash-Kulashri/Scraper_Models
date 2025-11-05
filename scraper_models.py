@@ -14,6 +14,7 @@ from urllib.parse import urljoin
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 import shutil
+import pandas as pd
 
 
 class PartstownModelsScraper:
@@ -29,6 +30,12 @@ class PartstownModelsScraper:
         # Track scraped parts to avoid duplicates (key: part_url, value: part_folder_path)
         self.scraped_parts_cache = {}
         self.cache_lock = threading.Lock()  # Thread-safe access to cache
+        
+        # CSV file for storing scraped data
+        self.csv_file_path = os.path.join(self.output_dir, "Scrapped_data.csv")
+        self.csv_lock = threading.Lock()  # Thread-safe access to CSV
+        self.csv_initialized = False
+        self.csv_max_pdf_columns = 0  # Track maximum number of PDF columns needed
         
     def _create_driver(self):
         """Create a new Selenium WebDriver instance (for parallel processing)"""
@@ -316,78 +323,207 @@ class PartstownModelsScraper:
             
             # Check for pagination - look for next page button
             try:
-                # Look for next page button (could be arrow, number, or text)
+                # Scroll to pagination area (usually at bottom)
+                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                time.sleep(2)
+                
                 next_button = None
+                next_page_clicked = False
                 
-                # Try finding next page button by various methods
+                # Method 1: Try to find the next numbered page button (e.g., "2", "3", etc.)
                 try:
-                    # Look for next arrow or button with number
-                    next_button = self.driver.find_element(By.XPATH,
-                        "//button[contains(@class, 'next')] | " +
-                        "//a[contains(@class, 'next')] | " +
-                        "//button[@aria-label='Next'] | " +
-                        "//a[@aria-label='Next'] | " +
-                        "//button[contains(text(), 'Next')] | " +
-                        "//a[contains(text(), 'Next')]")
-                except:
-                    pass
-                
-                # Try finding by pagination number buttons
-                if not next_button:
-                    try:
-                        # Try to find the next numbered button
-                        next_page_num = page_num + 1
-                        next_button = self.driver.find_element(By.XPATH,
-                            "//button[text()='{}'] | //a[text()='{}']".format(next_page_num, next_page_num))
-                    except:
-                        pass
-                
-                # Try finding arrow buttons (>, >>, etc.)
-                if not next_button:
-                    try:
-                        # Look for single right arrow
-                        arrows = self.driver.find_elements(By.XPATH,
-                            "//button[contains(text(), '>')] | " +
-                            "//a[contains(text(), '>')] | " +
-                            "//button[contains(@class, 'arrow')] | " +
-                            "//a[contains(@class, 'arrow')]")
-                        
-                        if arrows:
-                            # Filter to find next arrow (not last)
-                            for arrow in arrows:
-                                text = arrow.text.strip()
-                                if text == '>' or (len(text) == 1 and text in ['>', '→']):
-                                    next_button = arrow
+                    next_page_num = page_num + 1
+                    # Look for buttons/links with the next page number
+                    page_buttons = self.driver.find_elements(By.XPATH,
+                        f"//button[normalize-space(text())='{next_page_num}'] | " +
+                        f"//a[normalize-space(text())='{next_page_num}'] | " +
+                        f"//button[@aria-label='{next_page_num}'] | " +
+                        f"//a[@aria-label='{next_page_num}']"
+                    )
+                    
+                    for btn in page_buttons:
+                        try:
+                            if btn.is_displayed() and btn.is_enabled():
+                                # Check if it's not the current page (should not have active/selected class)
+                                classes = btn.get_attribute('class') or ''
+                                if 'active' not in classes.lower() and 'selected' not in classes.lower():
+                                    next_button = btn
                                     break
-                    except:
-                        pass
+                        except:
+                            continue
+                except Exception as e:
+                    print(f"  Method 1 (numbered button) failed: {e}")
                 
+                # Method 2: Try to find single right arrow (>) - next page button
+                if not next_button:
+                    try:
+                        # Look for all buttons/links containing '>'
+                        all_buttons = self.driver.find_elements(By.XPATH,
+                            "//button | //a"
+                        )
+                        
+                        for btn in all_buttons:
+                            try:
+                                text = btn.text.strip()
+                                # Look for single right arrow
+                                if text == '>' or text == '→' or (len(text) == 1 and text in ['>', '→']):
+                                    # Make sure it's not disabled
+                                    classes = btn.get_attribute('class') or ''
+                                    disabled = btn.get_attribute('disabled')
+                                    aria_disabled = btn.get_attribute('aria-disabled')
+                                    
+                                    if btn.is_displayed() and disabled != 'true' and aria_disabled != 'true':
+                                        # Check if it's not the last page button (double arrow)
+                                        parent = btn.find_element(By.XPATH, "./..")
+                                        parent_text = parent.text if parent else ''
+                                        if '>|' not in parent_text and '>>' not in parent_text:
+                                            next_button = btn
+                                            break
+                            except:
+                                continue
+                    except Exception as e:
+                        print(f"  Method 2 (arrow button) failed: {e}")
+                
+                # Method 3: Try finding by class names containing 'next'
+                if not next_button:
+                    try:
+                        next_buttons = self.driver.find_elements(By.XPATH,
+                            "//button[contains(@class, 'next')] | " +
+                            "//a[contains(@class, 'next')] | " +
+                            "//button[@aria-label='Next'] | " +
+                            "//a[@aria-label='Next'] | " +
+                            "//button[contains(text(), 'Next')] | " +
+                            "//a[contains(text(), 'Next')]"
+                        )
+                        
+                        for btn in next_buttons:
+                            try:
+                                if btn.is_displayed() and btn.is_enabled():
+                                    classes = btn.get_attribute('class') or ''
+                                    if 'disabled' not in classes.lower():
+                                        next_button = btn
+                                        break
+                            except:
+                                continue
+                    except Exception as e:
+                        print(f"  Method 3 (next class) failed: {e}")
+                
+                # Method 4: Try to find pagination container and look for next numbered button
+                if not next_button:
+                    try:
+                        # Find pagination container
+                        pagination_containers = self.driver.find_elements(By.XPATH,
+                            "//nav[contains(@class, 'pagination')] | " +
+                            "//div[contains(@class, 'pagination')] | " +
+                            "//ul[contains(@class, 'pagination')]"
+                        )
+                        
+                        for container in pagination_containers:
+                            try:
+                                next_page_num = page_num + 1
+                                buttons = container.find_elements(By.XPATH,
+                                    f".//button[normalize-space(text())='{next_page_num}'] | " +
+                                    f".//a[normalize-space(text())='{next_page_num}']"
+                                )
+                                
+                                for btn in buttons:
+                                    if btn.is_displayed() and btn.is_enabled():
+                                        next_button = btn
+                                        break
+                                
+                                if next_button:
+                                    break
+                            except:
+                                continue
+                    except Exception as e:
+                        print(f"  Method 4 (pagination container) failed: {e}")
+                
+                # Try to click the next button
                 if next_button:
                     try:
-                        # Check if button is enabled and visible
+                        # Scroll to button
+                        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});", next_button)
+                        time.sleep(1)
+                        
+                        # Check if button is still enabled and visible
                         if next_button.is_displayed():
-                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", next_button)
-                            time.sleep(1)
-                            next_button.click()
-                            time.sleep(3)  # Wait for new page to load
-                            page_num += 1
-                            
-                            if max_pages and page_num > max_pages:
-                                print(f"Reached max pages limit: {max_pages}")
-                                break
-                            continue
+                            # Try JavaScript click first (more reliable)
+                            try:
+                                self.driver.execute_script("arguments[0].click();", next_button)
+                                next_page_clicked = True
+                                print(f"  Clicked next page button (page {page_num + 1})")
+                            except:
+                                # Fallback to regular click
+                                try:
+                                    next_button.click()
+                                    next_page_clicked = True
+                                    print(f"  Clicked next page button (page {page_num + 1})")
+                                except Exception as e:
+                                    print(f"  Failed to click next button: {e}")
                         else:
-                            print("  Next button found but not visible")
-                            break
+                            print("  Next button not visible after scroll")
                     except Exception as e:
-                        print(f"  Error clicking next button: {e}")
+                        print(f"  Error preparing to click next button: {e}")
+                
+                if next_page_clicked:
+                    # Wait for new page to load
+                    time.sleep(3)
+                    
+                    # Wait for model cards to appear on new page
+                    try:
+                        WebDriverWait(self.driver, 15).until(
+                            EC.presence_of_element_located((By.CSS_SELECTOR, ".model-item"))
+                        )
+                        page_num += 1
+                        
+                        if max_pages and page_num > max_pages:
+                            print(f"Reached max pages limit: {max_pages}")
+                            break
+                        
+                        # Continue to next iteration
+                        continue
+                    except TimeoutException:
+                        print("  New page did not load properly - stopping pagination")
                         break
                 else:
+                    # Check if we're on the last page by looking for disabled next button or no more pages
+                    try:
+                        # Check if current page number is the last one
+                        current_page_elem = self.driver.find_elements(By.XPATH,
+                            f"//button[contains(@class, 'active') and normalize-space(text())='{page_num}'] | " +
+                            f"//a[contains(@class, 'active') and normalize-space(text())='{page_num}']"
+                        )
+                        
+                        # Check if there are any higher page numbers visible
+                        higher_pages = self.driver.find_elements(By.XPATH,
+                            f"//button[text()>'{page_num}'] | //a[text()>'{page_num}']"
+                        )
+                        
+                        if not higher_pages:
+                            print("  No more pages found - pagination complete")
+                            break
+                        else:
+                            print("  Could not find next button, but higher page numbers exist - trying alternative method")
+                            # Try clicking the first available higher page number
+                            for higher_page in higher_pages[:1]:  # Just try the first one
+                                try:
+                                    if higher_page.is_displayed():
+                                        self.driver.execute_script("arguments[0].click();", higher_page)
+                                        time.sleep(3)
+                                        page_num += 1
+                                        continue
+                                except:
+                                    pass
+                    except:
+                        pass
+                    
                     print("  No next page button found - pagination complete")
                     break
                     
             except Exception as e:
                 print(f"  Error checking pagination: {e}")
+                import traceback
+                traceback.print_exc()
                 break
         
         print(f"\n{'='*60}")
@@ -571,6 +707,7 @@ class PartstownModelsScraper:
             'Quantity Available': None,
             'Manufacturer': None,
             'Manufacturer #': None,
+            'Parts Town #': None,
             'Units': None
         }
         
@@ -592,6 +729,8 @@ class PartstownModelsScraper:
                             details_fields['Manufacturer'] = value
                         elif 'Manufacturer #' in label or ('Mfr' in label and '#' in label):
                             details_fields['Manufacturer #'] = value
+                        elif 'Parts Town #' in label or ('Parts Town' in label and '#' in label):
+                            details_fields['Parts Town #'] = value
                         elif 'Units' in label:
                             details_fields['Units'] = value
                 except:
@@ -822,7 +961,7 @@ class PartstownModelsScraper:
         content.append("=" * 60)
         
         # Second section: Product Details (only specified fields)
-        fields_to_include = ['List Price', 'Quantity Available', 'Manufacturer', 'Manufacturer #', 'Units']
+        fields_to_include = ['List Price', 'Quantity Available', 'Manufacturer', 'Manufacturer #', 'Parts Town #', 'Units']
         for key in fields_to_include:
             value = details.get(key)
             value_str = str(value) if value else "N/A"
@@ -853,6 +992,110 @@ class PartstownModelsScraper:
             f.write('\n'.join(content))
         print(f"Saved info: {os.path.basename(filepath)}")
     
+    def initialize_csv(self):
+        """Initialize CSV file with headers"""
+        with self.csv_lock:
+            if self.csv_initialized:
+                return
+            
+            # Ensure output directory exists
+            os.makedirs(self.output_dir, exist_ok=True)
+            
+            # Base columns
+            columns = [
+                'Model',
+                'Part',
+                'List Price',
+                'Quantity Available',
+                'Manufacturer',
+                'Manufacturer #',
+                'Parts Town #',
+                'Units'
+            ]
+            
+            # Create empty CSV with headers (PDF columns will be added dynamically)
+            df = pd.DataFrame(columns=columns)
+            df.to_csv(self.csv_file_path, index=False, encoding='utf-8')
+            
+            self.csv_initialized = True
+            print(f"CSV file initialized: {self.csv_file_path}")
+    
+    def write_csv_rows(self, rows):
+        """
+        Thread-safe method to write rows to CSV.
+        rows: List of dictionaries, each representing a row to write.
+              Each dict should have keys matching CSV columns plus PDF Link columns.
+        """
+        if not rows:
+            return
+        
+        with self.csv_lock:
+            try:
+                # Read existing CSV
+                if os.path.exists(self.csv_file_path) and os.path.getsize(self.csv_file_path) > 0:
+                    df = pd.read_csv(self.csv_file_path, encoding='utf-8')
+                else:
+                    # Initialize if file doesn't exist or is empty
+                    columns = [
+                        'Model', 'Part', 'List Price', 'Quantity Available',
+                        'Manufacturer', 'Manufacturer #', 'Parts Town #', 'Units'
+                    ]
+                    df = pd.DataFrame(columns=columns)
+                
+                # Find current max PDF columns
+                pdf_cols = [col for col in df.columns if col.startswith('PDF Link')]
+                current_max_pdf = len(pdf_cols)
+                
+                # Process rows and determine max PDF columns needed
+                max_pdf_needed = current_max_pdf
+                for row in rows:
+                    pdf_count = 0
+                    for key in row.keys():
+                        if key.startswith('PDF Link'):
+                            pdf_count += 1
+                    max_pdf_needed = max(max_pdf_needed, pdf_count)
+                
+                # Add new PDF columns if needed
+                if max_pdf_needed > current_max_pdf:
+                    for i in range(current_max_pdf + 1, max_pdf_needed + 1):
+                        df[f'PDF Link {i}'] = None
+                
+                # Prepare rows for DataFrame
+                rows_data = []
+                for row in rows:
+                    row_dict = {}
+                    # Add base columns
+                    for col in ['Model', 'Part', 'List Price', 'Quantity Available',
+                              'Manufacturer', 'Manufacturer #', 'Parts Town #', 'Units']:
+                        row_dict[col] = row.get(col, '')
+                    
+                    # Add PDF links
+                    pdf_link_keys = sorted([k for k in row.keys() if k.startswith('PDF Link')])
+                    for i in range(1, max_pdf_needed + 1):
+                        col_name = f'PDF Link {i}'
+                        if i <= len(pdf_link_keys):
+                            row_dict[col_name] = row.get(pdf_link_keys[i-1], '')
+                        else:
+                            row_dict[col_name] = ''
+                    
+                    rows_data.append(row_dict)
+                
+                # Create DataFrame from rows
+                new_df = pd.DataFrame(rows_data)
+                
+                # Append to existing DataFrame
+                df = pd.concat([df, new_df], ignore_index=True)
+                
+                # Save to CSV
+                df.to_csv(self.csv_file_path, index=False, encoding='utf-8')
+                
+                self.csv_max_pdf_columns = max(self.csv_max_pdf_columns, max_pdf_needed)
+                
+            except Exception as e:
+                print(f"Error writing to CSV: {e}")
+                import traceback
+                traceback.print_exc()
+    
     def duplicate_part_folder(self, source_folder, dest_folder):
         """Duplicate a part folder if it was already scraped"""
         try:
@@ -869,8 +1112,53 @@ class PartstownModelsScraper:
             print(f"  Error duplicating folder: {e}")
         return False
     
+    def read_part_details_from_info_file(self, info_file_path):
+        """Read part details from product_info.txt file"""
+        details = {}
+        pdf_urls = []
+        
+        try:
+            if not os.path.exists(info_file_path):
+                return details, pdf_urls
+            
+            with open(info_file_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+            
+            # Parse product details section
+            if 'PRODUCT DETAILS' in content:
+                details_section = content.split('PRODUCT DETAILS')[1].split('PDF MANUALS')[0]
+                for line in details_section.split('\n'):
+                    if ':' in line:
+                        parts = line.split(':', 1)
+                        if len(parts) == 2:
+                            key = parts[0].strip()
+                            value = parts[1].strip()
+                            if value and value != 'N/A':
+                                details[key] = value
+            
+            # Parse PDF links section
+            if 'PDF MANUALS' in content:
+                pdf_section = content.split('PDF MANUALS')[1]
+                for line in pdf_section.split('\n'):
+                    if 'PDF' in line and 'http' in line:
+                        # Extract URL
+                        if 'https://' in line:
+                            url_start = line.find('https://')
+                            url = line[url_start:].strip()
+                            if url and url not in pdf_urls:
+                                pdf_urls.append(url)
+                        elif 'http://' in line:
+                            url_start = line.find('http://')
+                            url = line[url_start:].strip()
+                            if url and url not in pdf_urls:
+                                pdf_urls.append(url)
+        except Exception as e:
+            print(f"  Error reading product_info.txt: {e}")
+        
+        return details, pdf_urls
+    
     def scrape_part(self, part, model_name, driver=None, session=None):
-        """Scrape a single part"""
+        """Scrape a single part and return CSV row data"""
         part_name = self.sanitize_filename(part['name'])
         part_url = part['url']
         
@@ -887,13 +1175,33 @@ class PartstownModelsScraper:
             
             if self.duplicate_part_folder(source_folder, part_folder):
                 print(f"Scraped (duplicated): {part_name} under model {model_name}")
-                return
+                # Read details from duplicated folder's product_info.txt
+                info_file = os.path.join(part_folder, 'product_info.txt')
+                details, pdf_urls = self.read_part_details_from_info_file(info_file)
+                
+                # Prepare CSV row data from cached details
+                csv_row = {
+                    'Model': model_name,
+                    'Part': part['name'],  # Use original part name, not sanitized
+                    'List Price': details.get('List Price', ''),
+                    'Quantity Available': details.get('Quantity Available', ''),
+                    'Manufacturer': details.get('Manufacturer', ''),
+                    'Manufacturer #': details.get('Manufacturer #', ''),
+                    'Parts Town #': details.get('Parts Town #', ''),
+                    'Units': details.get('Units', ''),
+                }
+                
+                # Add PDF links as separate columns
+                for idx, pdf_url in enumerate(pdf_urls, 1):
+                    csv_row[f'PDF Link {idx}'] = pdf_url
+                
+                return csv_row
         
         # Create folder structure: trane_models/{model_name}/{part_name}/
         model_folder = os.path.join(self.output_dir, self.sanitize_filename(model_name))
         part_folder = os.path.join(model_folder, part_name)
         
-        # Get part details
+        # Get part details (only if not duplicated)
         details, pdf_urls, product_page_url = self.get_part_details(part_url, driver=driver)
         
         if details:
@@ -915,7 +1223,25 @@ class PartstownModelsScraper:
             self.scraped_parts_cache[part_url] = part_folder
         
         print(f"Scraped: {part_name} ({pdf_count} PDFs downloaded) under model {model_name}")
+        
+        # Prepare CSV row data
+        csv_row = {
+            'Model': model_name,
+            'Part': part['name'],  # Use original part name, not sanitized
+            'List Price': details.get('List Price', '') if details else '',
+            'Quantity Available': details.get('Quantity Available', '') if details else '',
+            'Manufacturer': details.get('Manufacturer', '') if details else '',
+            'Manufacturer #': details.get('Manufacturer #', '') if details else '',
+            'Parts Town #': details.get('Parts Town #', '') if details else '',
+            'Units': details.get('Units', '') if details else '',
+        }
+        
+        # Add PDF links as separate columns
+        for idx, pdf_url in enumerate(pdf_urls, 1):
+            csv_row[f'PDF Link {idx}'] = pdf_url
+        
         time.sleep(2)
+        return csv_row
     
     def save_model_info(self, model_name, model_details, parts, filepath):
         """Save model information to Models.txt file"""
@@ -985,12 +1311,23 @@ class PartstownModelsScraper:
             models_file = os.path.join(model_folder, 'Models.txt')
             self.save_model_info(model['name'], model_details, parts, models_file)
             
-            # Scrape each part
+            # Scrape each part and collect CSV rows
+            csv_rows = []
             for part in parts:
                 try:
-                    self.scrape_part(part, model['name'], driver=driver, session=session)
+                    csv_row = self.scrape_part(part, model['name'], driver=driver, session=session)
+                    if csv_row:  # Only add if not None (not duplicated)
+                        csv_rows.append(csv_row)
                 except Exception as e:
                     print(f"  Error scraping part {part.get('name', 'Unknown')}: {e}")
+            
+            # Write all rows for this model together (ensures model adjacency)
+            if csv_rows:
+                try:
+                    self.write_csv_rows(csv_rows)
+                    print(f"  Wrote {len(csv_rows)} row(s) to CSV for model: {model['name']}")
+                except Exception as e:
+                    print(f"  Error writing CSV rows for model {model['name']}: {e}")
             
             return True
         except Exception as e:
@@ -1021,6 +1358,9 @@ class PartstownModelsScraper:
             
             # Create output directory
             os.makedirs(self.output_dir, exist_ok=True)
+            
+            # Initialize CSV file
+            self.initialize_csv()
             
             # Get all models
             models = self.extract_models(url)
